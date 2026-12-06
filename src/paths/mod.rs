@@ -98,12 +98,13 @@ impl DotPaths for Dot {
             None => None,
         };
 
-        let symlink_exists = if let Ok(target) = target.canonicalize() {
-            &target == copy_path
-        } else {
-            false
-        };
+        // A symlink left at the hard copy target (older versions copied the link
+        // itself with `sudo cp -R`) is not a hard copy: replace it.
         let hard_copy_exists = match hard_copy_target.clone() {
+            Some(path) if path.is_symlink() => {
+                remove_file_maybe_sudo(&path)?;
+                false
+            }
             Some(path) => path.exists(),
             None => false,
         };
@@ -142,6 +143,13 @@ impl DotPaths for Dot {
             }
         }
 
+        // Checked after creating the parent: `symlink_as_sudo` may have linked already.
+        let symlink_exists = if let Ok(target) = target.canonicalize() {
+            &target == copy_path
+        } else {
+            false
+        };
+
         // Link
         if !symlink_exists {
             let symlink_err = unix::fs::symlink(copy_path, target);
@@ -165,8 +173,8 @@ impl DotPaths for Dot {
         // Make hard copy if needed.
         if !hard_copy_exists {
             if let Some(hard_copy_target) = hard_copy_target.clone() {
-                debug!(source = ?target, dest = ?hard_copy_target, "Making hard copy");
-                copy(target, hard_copy_target.as_path())?;
+                debug!(source = ?copy_path, dest = ?hard_copy_target, "Making hard copy");
+                copy(copy_path, hard_copy_target.as_path())?;
             }
         }
 
@@ -231,21 +239,54 @@ fn move_original_to_backup(target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Copy a file or a directory (recursively), falling back to sudo where permissions require it.
+///
+/// Symlinks are resolved first, so the copy holds content, never a link.
 fn copy(from: &Path, to: &Path) -> Result<()> {
+    let from = &from.canonicalize().map_err(|cause| Copy {
+        from: from.to_path_buf(),
+        to: to.to_path_buf(),
+        cause: anyhow!("Failed to resolve copy source: {:?}", cause),
+    })?;
+
     if let Some(parent) = to.parent() {
         if !parent.exists() {
             debug!(parent = ?parent, "Creating copy target parent directory");
-            fs::create_dir_all(parent).map_err(|cause| Copy {
-                from: from.to_path_buf(),
-                to: to.to_path_buf(),
-                cause: anyhow!("Failed to create copy target parent: {:?}", cause),
-            })?;
+            match fs::create_dir_all(parent) {
+                Ok(()) => (),
+                Err(cause) if cause.kind() == std::io::ErrorKind::PermissionDenied => {
+                    debug!(parent = ?parent, "Creating copy target parent directory with sudo");
+                    let status = run_cmd(
+                        format!("mkdir `{:?}`", parent),
+                        Command::new("sudo").arg("mkdir").arg("-p").arg(parent),
+                    )?;
+                    if !status.success() {
+                        return Err(Copy {
+                            from: from.to_path_buf(),
+                            to: to.to_path_buf(),
+                            cause: anyhow!("Failed to create copy target parent (as sudo)"),
+                        });
+                    }
+                }
+                Err(cause) => {
+                    return Err(Copy {
+                        from: from.to_path_buf(),
+                        to: to.to_path_buf(),
+                        cause: anyhow!("Failed to create copy target parent: {:?}", cause),
+                    })
+                }
+            }
         }
     }
 
-    debug!(source = ?from, dest = ?to, "Copying file");
-    match fs::copy(from, to) {
-        Ok(_) => (),
+    debug!(source = ?from, dest = ?to, "Copying");
+    let copied = if from.is_dir() {
+        copy_dir_all(from, to)
+    } else {
+        fs::copy(from, to).map(|_| ())
+    };
+    match copied {
+        Ok(()) => (),
         Err(cause) => match cause.kind() {
             std::io::ErrorKind::PermissionDenied => {
                 debug!(source = ?from, dest = ?to, "Copying file with sudo");
@@ -272,6 +313,31 @@ fn copy(from: &Path, to: &Path) -> Result<()> {
     };
 
     Ok(())
+}
+
+fn copy_dir_all(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let dest = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_dir_all(&entry.path(), &dest)?;
+        } else {
+            fs::copy(entry.path(), dest)?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_file_maybe_sudo(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(cause) if cause.kind() == std::io::ErrorKind::PermissionDenied => unlink_sudo(path),
+        Err(error) => Err(Unlink {
+            error,
+            path: path.to_path_buf(),
+        }),
+    }
 }
 
 fn set_permissions(path: &Path, permissions: u32) -> Result<()> {
@@ -332,9 +398,7 @@ fn symlink_as_sudo(dot: &Dot) -> Result<()> {
             return Err(Symlink {
                 source_path: copy_path.to_owned(),
                 target: target.to_owned(),
-                cause: std::io::Error::other(
-                    "Failed to create parent (as sudo)",
-                ),
+                cause: std::io::Error::other("Failed to create parent (as sudo)"),
             });
         }
     }
@@ -353,9 +417,7 @@ fn symlink_as_sudo(dot: &Dot) -> Result<()> {
         return Err(Symlink {
             source_path: copy_path.to_owned(),
             target: target.to_owned(),
-            cause: std::io::Error::other(
-                "Failed to create symlink (as sudo)",
-            ),
+            cause: std::io::Error::other("Failed to create symlink (as sudo)"),
         });
     }
 
@@ -399,9 +461,7 @@ fn unlink_sudo<P: AsRef<Path> + ?Sized>(path: &P) -> Result<()> {
     )?;
     if !status.success() {
         return Err(Unlink {
-            error: std::io::Error::other(
-                "Failed to delete symlink (as sudo)",
-            ),
+            error: std::io::Error::other("Failed to delete symlink (as sudo)"),
             path: path.as_ref().to_path_buf(),
         });
     }
@@ -421,4 +481,58 @@ fn run_cmd(log_prefix: String, cmd: &mut Command) -> io::Result<ExitStatus> {
         .for_each(|line| warn!(cmd = %log_prefix, "{}", line.unwrap_or_default()));
 
     child.wait()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_copies_a_directory_recursively() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("theme");
+        fs::create_dir_all(from.join("assets")).unwrap();
+        fs::write(from.join("theme.conf"), "name = test").unwrap();
+        fs::write(from.join("assets/bg.svg"), "<svg/>").unwrap();
+
+        let to = dir.path().join("themes/01-test");
+        copy(&from, &to).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(to.join("theme.conf")).unwrap(),
+            "name = test"
+        );
+        assert_eq!(
+            fs::read_to_string(to.join("assets/bg.svg")).unwrap(),
+            "<svg/>"
+        );
+    }
+
+    /// A hard copy must hold the content, not a link back to the rendered dotfile:
+    /// tools like SDDM ignore symlinks.
+    #[test]
+    fn copy_from_a_symlink_makes_a_real_file_and_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("session.desktop");
+        fs::write(&file, "[Desktop Entry]").unwrap();
+        let theme = dir.path().join("theme");
+        fs::create_dir_all(&theme).unwrap();
+        fs::write(theme.join("theme.conf"), "name = test").unwrap();
+
+        let file_link = dir.path().join("session.desktop_linked");
+        let theme_link = dir.path().join("theme_linked");
+        unix::fs::symlink(&file, &file_link).unwrap();
+        unix::fs::symlink(&theme, &theme_link).unwrap();
+
+        let file_copy = dir.path().join("out/session.desktop");
+        let theme_copy = dir.path().join("out/theme");
+        copy(&file_link, &file_copy).unwrap();
+        copy(&theme_link, &theme_copy).unwrap();
+
+        assert!(!file_copy.is_symlink());
+        assert_eq!(fs::read_to_string(&file_copy).unwrap(), "[Desktop Entry]");
+        assert!(!theme_copy.is_symlink());
+        assert!(theme_copy.is_dir());
+        assert!(!theme_copy.join("theme.conf").is_symlink());
+    }
 }
