@@ -433,6 +433,10 @@ impl Bombadil {
                 match dirs::config_dir() {
                     None => Err(anyhow!("$XDG_CONFIG does not exist")),
                     Some(config_dir) => {
+                        // A fresh home may not have `$XDG_CONFIG` (usually `~/.config`) yet.
+                        fs::create_dir_all(&config_dir).map_err(|err| {
+                            anyhow!("Failed to create {:?} : {}", config_dir, err)
+                        })?;
                         let bombadil_xdg_config = config_dir.join(BOMBADIL_CONFIG);
 
                         // Attempt to locate a previous '$HOME/.settings/bombadil.toml' link and remove it
@@ -2280,3 +2284,74 @@ fn dot_display_paths(dot: &config::Dot, dotfiles_dir: &Path) -> (String, String)
 
 // v3 integration tests have been removed.
 // All CUJs are covered by the container-based e2e suite in tests/e2e.rs.
+
+#[cfg(test)]
+mod repo_tests {
+    use std::path::Path;
+    use std::process::Command;
+
+    /// Every submodule entry (gitlink) in the tree needs a URL in `.gitmodules`.
+    /// A stray one, e.g. from a local agent worktree, makes
+    /// `cargo install --git` of this repository fail.
+    #[test]
+    fn no_gitlink_without_gitmodules_entry() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let output = match Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["ls-files", "--stage"])
+            .output()
+        {
+            Ok(output) if output.status.success() => output,
+            // Not a git checkout (e.g. a packaged crate): nothing to check.
+            _ => return,
+        };
+        let gitmodules = std::fs::read_to_string(root.join(".gitmodules")).unwrap_or_default();
+
+        let stray: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| line.starts_with("160000 "))
+            .filter_map(|line| line.split('\t').nth(1))
+            .filter(|path| !gitmodules.contains(&format!("path = {path}")))
+            .map(String::from)
+            .collect();
+
+        assert!(
+            stray.is_empty(),
+            "submodule entries without a .gitmodules URL: {stray:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod link_self_config_tests {
+    use super::*;
+    use sealed_test::prelude::*;
+    use std::env;
+
+    /// `bombadil install` on a fresh home that has no `~/.config` yet.
+    #[sealed_test]
+    fn link_self_config_creates_missing_config_dir() {
+        let home = tempfile::tempdir().unwrap();
+        env::set_var("HOME", home.path());
+        env::remove_var("XDG_CONFIG_HOME");
+
+        let dotfiles = home.path().join("dotfiles");
+        fs::create_dir_all(&dotfiles).unwrap();
+        fs::write(
+            dotfiles.join(BOMBADIL_CONFIG),
+            "dotfiles_dir = \"dotfiles\"\n",
+        )
+        .unwrap();
+        assert!(!home.path().join(".config").exists());
+
+        Bombadil::link_self_config(Some(dotfiles.clone())).unwrap();
+
+        let link = home.path().join(".config").join(BOMBADIL_CONFIG);
+        assert!(link.is_symlink());
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            dotfiles.join(BOMBADIL_CONFIG).canonicalize().unwrap()
+        );
+    }
+}

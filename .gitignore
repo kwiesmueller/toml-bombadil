@@ -3,3 +3,4 @@
 *.bk
 test_tmp*
 .dots/
+.claude/worktrees/
