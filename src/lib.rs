@@ -433,6 +433,10 @@ impl Bombadil {
                 match dirs::config_dir() {
                     None => Err(anyhow!("$XDG_CONFIG does not exist")),
                     Some(config_dir) => {
+                        // A fresh home may not have `$XDG_CONFIG` (usually `~/.config`) yet.
+                        fs::create_dir_all(&config_dir).map_err(|err| {
+                            anyhow!("Failed to create {:?} : {}", config_dir, err)
+                        })?;
                         let bombadil_xdg_config = config_dir.join(BOMBADIL_CONFIG);
 
                         // Attempt to locate a previous '$HOME/.settings/bombadil.toml' link and remove it
@@ -2315,6 +2319,39 @@ mod repo_tests {
         assert!(
             stray.is_empty(),
             "submodule entries without a .gitmodules URL: {stray:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod link_self_config_tests {
+    use super::*;
+    use sealed_test::prelude::*;
+    use std::env;
+
+    /// `bombadil install` on a fresh home that has no `~/.config` yet.
+    #[sealed_test]
+    fn link_self_config_creates_missing_config_dir() {
+        let home = tempfile::tempdir().unwrap();
+        env::set_var("HOME", home.path());
+        env::remove_var("XDG_CONFIG_HOME");
+
+        let dotfiles = home.path().join("dotfiles");
+        fs::create_dir_all(&dotfiles).unwrap();
+        fs::write(
+            dotfiles.join(BOMBADIL_CONFIG),
+            "dotfiles_dir = \"dotfiles\"\n",
+        )
+        .unwrap();
+        assert!(!home.path().join(".config").exists());
+
+        Bombadil::link_self_config(Some(dotfiles.clone())).unwrap();
+
+        let link = home.path().join(".config").join(BOMBADIL_CONFIG);
+        assert!(link.is_symlink());
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            dotfiles.join(BOMBADIL_CONFIG).canonicalize().unwrap()
         );
     }
 }
