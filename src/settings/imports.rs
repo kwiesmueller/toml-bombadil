@@ -1,3 +1,4 @@
+use crate::settings::packages::Package;
 use crate::settings::profiles::ActiveProfile;
 use crate::settings::Settings;
 use crate::Profile;
@@ -45,6 +46,11 @@ pub struct ImportedSettings {
     /// Paths to merge with the main configuration
     #[serde(default)]
     pub import: Vec<ImportPath>,
+
+    /// Package lists written at the top level (`[packages.NAME]`), the layout
+    /// used by standalone package files such as `packages/cli.toml`.
+    #[serde(default)]
+    pub packages: HashMap<String, Package>,
 }
 
 impl Settings {
@@ -147,6 +153,61 @@ impl Settings {
             }
             self.settings.dots.insert(key.to_owned(), dot_with_sub_path);
         }
+        // Packages may sit under `[settings.packages]` or at the top level.
+        for (key, package) in sub_settings
+            .settings
+            .packages
+            .into_iter()
+            .chain(sub_settings.packages)
+        {
+            if self.settings.packages.contains_key(&key) {
+                warn!(key = %key, "Duplicate package in imports, skipping");
+                continue;
+            }
+            self.settings.packages.insert(key, package);
+        }
         self.profiles.extend(sub_settings.profiles);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn merge_imports_reads_packages_from_imported_files() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("packages")).unwrap();
+        // Top-level layout, as in a standalone package list.
+        fs::write(
+            dir.path().join("packages/cli.toml"),
+            "[packages.ripgrep]\ntags = [\"cli\"]\n[packages.ripgrep.install]\ndnf = \"ripgrep\"\n",
+        )
+        .unwrap();
+        // `[settings.packages]` layout, next to dots.
+        fs::write(
+            dir.path().join("tools.toml"),
+            "[settings.packages.jq]\ntags = [\"cli\"]\n[settings.packages.jq.install]\napt = \"jq\"\n",
+        )
+        .unwrap();
+
+        let mut settings = Settings {
+            dotfiles_dir: dir.path().to_path_buf(),
+            import: vec![
+                ImportPath::Simple("packages/cli.toml".into()),
+                ImportPath::Simple("tools.toml".into()),
+            ],
+            ..Default::default()
+        };
+        settings.merge_imports().unwrap();
+
+        let mut names: Vec<&String> = settings.settings.packages.keys().collect();
+        names.sort();
+        assert_eq!(names, vec!["jq", "ripgrep"]);
+        assert_eq!(
+            settings.settings.packages["ripgrep"].tags,
+            vec!["cli".to_string()]
+        );
     }
 }
