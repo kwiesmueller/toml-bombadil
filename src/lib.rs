@@ -2280,3 +2280,41 @@ fn dot_display_paths(dot: &config::Dot, dotfiles_dir: &Path) -> (String, String)
 
 // v3 integration tests have been removed.
 // All CUJs are covered by the container-based e2e suite in tests/e2e.rs.
+
+#[cfg(test)]
+mod repo_tests {
+    use std::path::Path;
+    use std::process::Command;
+
+    /// Every submodule entry (gitlink) in the tree needs a URL in `.gitmodules`.
+    /// A stray one, e.g. from a local agent worktree, makes
+    /// `cargo install --git` of this repository fail.
+    #[test]
+    fn no_gitlink_without_gitmodules_entry() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let output = match Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["ls-files", "--stage"])
+            .output()
+        {
+            Ok(output) if output.status.success() => output,
+            // Not a git checkout (e.g. a packaged crate): nothing to check.
+            _ => return,
+        };
+        let gitmodules = std::fs::read_to_string(root.join(".gitmodules")).unwrap_or_default();
+
+        let stray: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| line.starts_with("160000 "))
+            .filter_map(|line| line.split('\t').nth(1))
+            .filter(|path| !gitmodules.contains(&format!("path = {path}")))
+            .map(String::from)
+            .collect();
+
+        assert!(
+            stray.is_empty(),
+            "submodule entries without a .gitmodules URL: {stray:?}"
+        );
+    }
+}
